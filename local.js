@@ -8,12 +8,20 @@ const LV = {
   1: { ca: 'GROC', es: 'AMARILLO', en: 'YELLOW', c: '#facc15' },
   0: { ca: 'SENSE RISC', es: 'SIN RIESGO', en: 'NO RISK', c: '#22c55e' },
 };
+// No depth is not a depth of 0: the point is outside the box, or the model reads it as sea.
+const UNKNOWN = {
+  ca: "Fora de l'àrea de terra analitzada: el risc en aquest punt no es coneix.",
+  es: 'Fuera del área de tierra analizada: no se conoce el riesgo en este punto.',
+  en: 'Outside the analysed land area: the risk at this point is not known.',
+};
 const levelOf = (d) => (d >= 1 ? 3 : d >= 0.3 ? 2 : d >= 0.05 ? 1 : 0);
 const lon2x = (lon, z) => ((lon + 180) / 360) * 2 ** z;
 const lat2y = (lat, z) => { const r = (lat * Math.PI) / 180; return ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * 2 ** z; };
 const x2lon = (x, z) => (x / 2 ** z) * 360 - 180;
 const y2lat = (y, z) => (Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / 2 ** z))) * 180) / Math.PI;
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+const langOf = () => document.querySelector('#langTabs button.on').dataset.l;
 
 let map, st, api;
 const L = { gauges: [], reservoirs: [], draft: null, log: [], marker: null };
@@ -51,7 +59,7 @@ export function initLocal(m, s, a) {
   $('addrGo').onclick = searchAddress;
   $('addr').onkeydown = (e) => e.key === 'Enter' && searchAddress();
   $('send').onclick = sendDraft;
-  document.querySelectorAll('#langTabs button').forEach((b) => b.onclick = () => { document.querySelectorAll('#langTabs button').forEach((x) => x.classList.toggle('on', x === b)); renderDraft(); });
+  document.querySelectorAll('#langTabs button').forEach((b) => b.onclick = () => { document.querySelectorAll('#langTabs button').forEach((x) => x.classList.toggle('on', x === b)); renderDraft(); showAddress(); });
   loadACA().catch((e) => { console.error(e); $('acaNote').textContent = 'ACA open data unavailable: ' + e.message; });
 }
 
@@ -310,7 +318,9 @@ async function searchAddress() {
 }
 export function showAddress() {
   if (!L.addr) return;
-  const { name, lon, lat } = L.addr, d = depthAtLngLat(lon, lat) || 0, lv = levelOf(d);
+  const { name, lon, lat } = L.addr, d = depthAtLngLat(lon, lat);
+  if (d === null) { $('addrRes').innerHTML = `<div class="card"><b>${esc(name)}</b><div class="cap">${UNKNOWN[langOf()]}</div></div>`; return; }
+  const lv = levelOf(d);
   let g = null, gd = Infinity; for (const x of L.gauges) { const dd = (x.lon - lon) ** 2 + (x.lat - lat) ** 2; if (dd < gd) { gd = dd; g = x; } }
   const km = g ? Math.sqrt(gd) * 111 * Math.cos((lat * Math.PI) / 180) : 0;
   $('addrRes').innerHTML = `<div class="card" style="border-color:${LV[lv].c}"><div class="row"><b>${esc(name)}</b><span class="badge" style="background:${LV[lv].c}">${LV[lv].en}</span></div>
@@ -329,19 +339,21 @@ const ADV = {
 export function draft(d) { L.draft = { ...d, when: st.fcPeak }; renderDraft(); $('comms').scrollIntoView({ behavior: 'smooth', block: 'start' }); }
 function renderDraft() {
   const d = L.draft; if (!d) return;
-  const lang = document.querySelector('#langTabs button.on').dataset.l, lv = LV[d.level];
+  const lang = langOf(), lv = LV[d.level];
   const depth = d.depth.toFixed(1), whenTx = d.when ? { ca: ` Pic previst: ${d.when}.`, es: ` Pico previsto: ${d.when}.`, en: ` Expected peak: ${d.when}.` } : { ca: '', es: '', en: '' };
   const T = {
     ca: `ES-ALERT · ALERTA INUNDACIÓ ${lv.ca}\n${d.target}: aigua prevista fins a ${depth} m.${whenTx.ca}\n${ADV[d.level].ca}\nInfo: Protecció Civil Catalunya. Emergències: 112.`,
     es: `ES-ALERT · ALERTA INUNDACIÓN ${lv.es}\n${d.target}: agua prevista hasta ${depth} m.${whenTx.es}\n${ADV[d.level].es}\nInfo: Protecció Civil Catalunya. Emergencias: 112.`,
     en: `ES-ALERT · FLOOD ALERT ${lv.en}\n${d.target}: water expected up to ${depth} m.${whenTx.en}\n${ADV[d.level].en}\nInfo: Catalan Civil Protection. Emergencies: 112.`,
   };
-  const sms = `[${lv.ca}] Inundacio ${d.target.slice(0, 40)}: fins ${depth}m. ${ADV[d.level].ca.split('.')[0]}. 112`.slice(0, 160);
+  const W = { ca: { sms: 'Inundacio', upTo: 'fins', push: 'Alerta inundació', water: 'aigua prevista fins a' }, es: { sms: 'Inundacion', upTo: 'hasta', push: 'Alerta inundación', water: 'agua prevista hasta' }, en: { sms: 'Flood', upTo: 'up to', push: 'Flood alert', water: 'water expected up to' } }[lang];
+  const head = `[${lv[lang]}] ${W.sms} `, tail = `: ${W.upTo} ${depth}m. ${ADV[d.level][lang].split('.')[0]}. 112`;
+  const sms = head + d.target.slice(0, Math.min(40, 160 - head.length - tail.length)) + tail; // shorten the place, never the advice or 112
   $('draftBox').innerHTML = `<div class="row"><b>${esc(d.target)}</b><span class="badge" style="background:${lv.c}">${lv.en}</span></div>
     <div class="cap">Scope: ${d.scope} · broadcast polygon limited to the affected ${d.scope === 'street' ? 'street segment' : d.scope === 'address' ? 'building and neighbours' : '250 m block'}</div>
     <div class="phone"><div class="es">⚠ ${lang === 'ca' ? 'Alerta de Protecció Civil' : lang === 'es' ? 'Alerta de Protección Civil' : 'Civil Protection Alert'}</div><pre>${esc(T[lang])}</pre></div>
     <div class="cap">SMS (${sms.length}/160): ${esc(sms)}</div>
-    <div class="cap">Push: <b>${lv.en} flood alert · ${esc(d.target)}</b> — up to ${depth} m expected.</div>`;
+    <div class="cap">Push: <b>${W.push} ${lv[lang]} · ${esc(d.target)}</b> — ${W.water} ${depth} m.</div>`;
   $('send').disabled = false;
 }
 function sendDraft() {
